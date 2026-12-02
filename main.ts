@@ -91,6 +91,18 @@ const held = new Map<string, Held>();
 const coolUntil = new Map<string, number>();
 const trancheLeft = new Map<string, number>();
 const coreTarget = new Set<string>();
+// Symbols cut by the drawdown guard: out of the deploy target until their
+// cooldown expires, then they rejoin with remaining tranches intact.
+const coreSuspended = new Set<string>();
+// Deploy buys awaiting their fill outcome, keyed by the client_id we issued
+// (fills arrive in the next batch; tranche accounting moves only on fills,
+// never on pushed orders). Consecutive failed attempts per symbol, for the
+// bounded retry: after DEPLOY_MAX_FAILS rejections/missing fills the
+// current tranche is abandoned and the next one is tried.
+const pendingDeploy = new Map<string, { symbol: string; sinceSeq: number }>();
+const deployFails = new Map<string, number>();
+const DEPLOY_MAX_FAILS = 30;
+let deploySeq = 0;
 const sleeveHist: Record<Sleeve, number[]> = { mom: [], mr: [] };
 const realized: Record<Sleeve, number> = { mom: 0, mr: 0 };
 let coreDone = false;
@@ -162,6 +174,20 @@ await runBars({
 
     // Reconcile my book with the authoritative account, and price fills.
     for (const fill of batch.fills) {
+      // Deploy-tranche reconciliation: a tranche counts only when its fill
+      // is confirmed. A rejection (no_bar, max_slippage, ...) or a fill
+      // that never arrives leaves the tranche open for a bounded retry.
+      const pend = pendingDeploy.get(fill.client_id);
+      if (pend !== undefined && fill.side === 'buy') {
+        pendingDeploy.delete(fill.client_id);
+        if (fill.status === 'filled') {
+          const left = trancheLeft.get(pend.symbol) ?? 0;
+          if (left > 0) trancheLeft.set(pend.symbol, left - 1);
+          deployFails.set(pend.symbol, 0);
+        } else {
+          deployFails.set(pend.symbol, (deployFails.get(pend.symbol) ?? 0) + 1);
+        }
+      }
       if (fill.status !== 'filled') continue;
       const prev = prevPos.get(fill.symbol);
       const rec = held.get(fill.symbol);
@@ -169,6 +195,15 @@ await runBars({
         const q = BigInt(fill.qty);
         const costShare = (Number(q) / Number(prev.qty)) * Number(prev.cost);
         realized[rec.sleeve] += (Number(BigInt(fill.notional_quote_units)) - Number(BigInt(fill.fee_quote_units)) - costShare) / 1e6;
+      }
+    }
+    // A pushed deploy buy whose fill never arrived at all: fills are due
+    // in the very next batch, so anything still pending two bars after it
+    // was decided is missing — count it as a failed attempt and retry.
+    for (const [clientId, pend] of [...pendingDeploy]) {
+      if (pend.sinceSeq <= batch.seq - 2) {
+        pendingDeploy.delete(clientId);
+        deployFails.set(pend.symbol, (deployFails.get(pend.symbol) ?? 0) + 1);
       }
     }
     for (const symbol of [...held.keys()]) {
@@ -224,6 +259,7 @@ await runBars({
         if ((s.ret120 !== null && s.ret120 < MOM_TREND_BREAK) || r <= MOM_STOP) {
           sellAll(1n, 1n);
           coreTarget.delete(symbol);
+          coreSuspended.delete(symbol);
           coolUntil.set(symbol, batch.seq + COOL_MOM_BARS);
         } else if (rec.trimPending === 2) {
           // Second half of the +2.5% trim, one bar after the first half:
@@ -274,6 +310,14 @@ await runBars({
         if (qty > 0n) {
           push({ side: 'sell', symbol: worst, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
           lastDdCut = batch.seq;
+          // The halving must not be undone by an immediate rebuy: cool the
+          // symbol off and take it out of the deploy target until the
+          // cooldown expires (it rejoins then, remaining tranches intact).
+          coolUntil.set(worst, batch.seq + COOL_MOM_BARS);
+          if (coreTarget.has(worst)) {
+            coreTarget.delete(worst);
+            coreSuspended.add(worst);
+          }
         }
       }
     }
@@ -299,15 +343,15 @@ await runBars({
     const blocked = ddBps <= DD_BLOCK_BPS;
     const equity = state.equity;
     // Places a buy if it fits cash, the weight cap and the minimum notional.
-    // Returns true only when an order was actually pushed, so tranche
-    // counters advance only on real fills-to-be, never on skipped buys.
-    const buy = (symbol: string, amount: bigint, sleeve: Sleeve): boolean => {
+    // Returns true only when an order was actually pushed. A caller-supplied
+    // client_id lets the caller match the fill that comes back next batch.
+    const buy = (symbol: string, amount: bigint, sleeve: Sleeve, clientId?: string): boolean => {
       if (blocked || amount <= 0n) return false;
       let room = state.weightRoom(symbol);
       if (room > cashLeft) room = cashLeft;
       const spend = amount < room ? amount : room;
       if (spend < minNotional) return false;
-      push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: clientId });
       cashLeft -= spend;
       const prev = held.get(symbol);
       if (prev === undefined) held.set(symbol, { sleeve, age: 0, trimmed: false, trim1: false, trim2: false, topup: sleeve === 'mr', exiting: false, trimPending: 0 });
@@ -346,12 +390,34 @@ await runBars({
         const p = state.positions.get(symbol);
         return sum + (p === undefined ? 0n : state.value(symbol, p.qty));
       }, 0n);
+      // Symbols cut by the drawdown guard rejoin the deploy target once
+      // their cooldown has expired, with remaining tranches intact.
+      for (const symbol of [...coreSuspended]) {
+        if ((coolUntil.get(symbol) ?? -1) <= batch.seq) {
+          coreSuspended.delete(symbol);
+          coreTarget.add(symbol);
+        }
+      }
       for (const symbol of [...coreTarget]) {
         const left = trancheLeft.get(symbol) ?? 0;
         if (left <= 0) continue;
         const rec = held.get(symbol);
         if (rec !== undefined && rec.sleeve !== 'mom') continue;
         if ((coolUntil.get(symbol) ?? -1) > batch.seq) continue;
+        // Never push a second deploy buy while the previous tranche's fill
+        // is still in flight — one pending deploy buy per symbol at most.
+        let awaiting = false;
+        for (const pend of pendingDeploy.values()) {
+          if (pend.symbol === symbol) { awaiting = true; break; }
+        }
+        if (awaiting) continue;
+        // Bounded retry: after DEPLOY_MAX_FAILS consecutive failed attempts
+        // (rejected or missing fill) abandon this tranche and move on.
+        if ((deployFails.get(symbol) ?? 0) >= DEPLOY_MAX_FAILS) {
+          trancheLeft.set(symbol, left - 1);
+          deployFails.set(symbol, 0);
+          continue;
+        }
         const remaining = coreBudget - heldMom;
         if (remaining <= 0n) break;
         let amt = remaining / BigInt(left);
@@ -359,7 +425,12 @@ await runBars({
         if (amt > cap40) amt = cap40;
         if (coreHalf) amt /= 2n;
         if (amt >= minNotional) {
-          if (buy(symbol, amt, 'mom')) trancheLeft.set(symbol, left - 1);
+          // Tranche accounting moves only when this buy's fill is
+          // confirmed (see the fills loop above), never on the push.
+          const clientId = `dep-${symbol}-${deploySeq++}`;
+          if (buy(symbol, amt, 'mom', clientId)) {
+            pendingDeploy.set(clientId, { symbol, sinceSeq: batch.seq });
+          }
         }
       }
 

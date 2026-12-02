@@ -8,8 +8,14 @@ An adaptive two-sleeve portfolio bot: a slow momentum rotation core that holds t
 
 ## Run it
 
+From this repo's root — the paths are relative to the bounty workdir layout,
+where the kit sits alongside `repos/` (pass your own `--kit` path if yours
+differs):
+
 ```sh
-node ~/workspace/makefun/stocks-race-24h-20261202-0400/kit/stocks-race-24h-20261202-0400-kit/cli/makefun.mjs grade-local --kit ~/workspace/makefun/stocks-race-24h-20261202-0400/kit/stocks-race-24h-20261202-0400-kit --bot . --driver process --json
+node ../kit/stocks-race-24h-20261202-0400-kit/cli/makefun.mjs grade-local \
+  --kit ../kit/stocks-race-24h-20261202-0400-kit \
+  --bot . --driver process --json
 ```
 
 ---
